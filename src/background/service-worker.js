@@ -27,6 +27,7 @@ import {
   toggleFavorite,
   matchEntriesForHost,
 } from "../lib/vault.js";
+import { applyBitwardenSync, fingerprint } from "../lib/bitwarden-sync.js";
 import {
   getToken,
   getUserEmail,
@@ -441,12 +442,41 @@ async function handleImportEntries({ entries }) {
       // Mint a fresh id rather than trusting one from the imported file: a
       // colliding id would give the vault two entries the same id, which the
       // merge and delete paths both key on.
-      vaultData.entries.push(newEntry({ ...e, id: undefined }));
+      const entry = newEntry({ ...e, id: undefined });
+      // Remember what Bitwarden items looked like on import, so a later
+      // "Sync from Bitwarden" can tell their own edits from DrivePass edits.
+      if (entry.source?.app === "bitwarden") {
+        entry.source = { ...entry.source, fingerprint: await fingerprint(entry) };
+      }
+      vaultData.entries.push(entry);
       imported++;
     }
   }
   const sync = await persistVault();
   return { ok: true, count: imported, skipped: entries.length - imported, sync };
+}
+
+// "Sync from Bitwarden": apply a newer Bitwarden export (parsed and, if
+// password protected, decrypted by the options page) to the vault.
+async function handleBitwardenSync({ entries, hasIds, removeMissing }) {
+  if (!(await hydrate())) throw new Error("Vault is locked.");
+  touchActivity();
+  if (!Array.isArray(entries) || !entries.length) throw new Error("No items found in the Bitwarden export.");
+  const summary = await applyBitwardenSync(vaultData, entries, {
+    hasIds: !!hasIds,
+    removeMissing: !!removeMissing,
+  });
+  const changed = summary.added || summary.updated || summary.trashed || summary.unchanged;
+  const sync = changed ? await persistVault() : null;
+  const last = {
+    at: Date.now(),
+    added: summary.added,
+    updated: summary.updated,
+    conflicts: summary.conflicts.length,
+    trashed: summary.trashed,
+  };
+  await chrome.storage.local.set({ bitwarden_last_sync: last });
+  return { ok: true, ...summary, sync };
 }
 
 async function handleSaveEntry({ entry }) {
@@ -742,6 +772,7 @@ const ROUTES = {
   PURGE_ALL_TRASH: handlePurgeAllTrash,
   TOGGLE_FAVORITE: handleToggleFavorite,
   IMPORT_ENTRIES: handleImportEntries,
+  BITWARDEN_SYNC: handleBitwardenSync,
   SAVE_ENTRY: handleSaveEntry,
   DELETE_ENTRY: handleDeleteEntry,
   GET_MATCHES: handleGetMatches,

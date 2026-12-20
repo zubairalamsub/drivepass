@@ -1,5 +1,140 @@
 // importer.js — CSV import / export parser for Bitwarden, LastPass, Chrome, 1Password.
 import { newEntry } from "./vault.js";
+import {
+  bitwardenExportKind,
+  decryptBitwardenExport,
+  BitwardenExportError,
+  ACCOUNT_RESTRICTED_MESSAGE,
+} from "./bitwarden-export.js";
+
+// Bitwarden CipherType values (bitwarden/clients, libs/common/src/vault/enums/cipher-type.ts).
+const BW_LOGIN = 1;
+const BW_SECURE_NOTE = 2;
+const BW_CARD = 3;
+const BW_IDENTITY = 4;
+const BW_SSH_KEY = 5;
+
+// Lines "Label: value" for the non-empty values, joined.
+function labelled(pairs) {
+  return pairs
+    .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== "")
+    .map(([k, v]) => `${k}: ${v}`)
+    .join("\n");
+}
+
+function joinNotes(...parts) {
+  return parts.filter((p) => p && String(p).trim()).join("\n\n");
+}
+
+// One Bitwarden JSON item -> DrivePass entry. `source` records where it came
+// from so a later "Sync from Bitwarden" can find and update it.
+export function bitwardenItemToEntry(item) {
+  const login = item.login || {};
+  const card = item.card || {};
+  const uri = (Array.isArray(login.uris) && login.uris[0] && login.uris[0].uri) || item.uri || "";
+  const customFields = Array.isArray(item.fields)
+    ? labelled(item.fields.map((f) => [f && f.name ? f.name : "Field", f && f.value]))
+    : "";
+
+  let type = "login";
+  let extra = "";
+  if (item.type === BW_SECURE_NOTE) type = "note";
+  else if (item.type === BW_CARD) type = "card";
+  else if (item.type === BW_IDENTITY) {
+    type = "note";
+    const id = item.identity || {};
+    const name = [id.title, id.firstName, id.middleName, id.lastName].filter(Boolean).join(" ");
+    const address = [id.address1, id.address2, id.address3, id.city, id.state, id.postalCode, id.country]
+      .filter(Boolean)
+      .join(", ");
+    extra = labelled([
+      ["Name", name],
+      ["Email", id.email],
+      ["Phone", id.phone],
+      ["Company", id.company],
+      ["Address", address],
+      ["Username", id.username],
+    ]);
+  } else if (item.type === BW_SSH_KEY) {
+    type = "note";
+    const k = item.sshKey || {};
+    extra = labelled([
+      ["Public key", k.publicKey],
+      ["Fingerprint", k.keyFingerprint],
+      ["Private key", k.privateKey],
+    ]);
+  } else if (item.type !== BW_LOGIN && item.type !== undefined) {
+    type = "note";
+  }
+
+  return newEntry({
+    type,
+    name: item.name || uri || login.username || "Bitwarden Import",
+    url: type === "login" ? uri : "",
+    username: type === "login" ? login.username || "" : "",
+    password: type === "login" ? login.password || "" : "",
+    totp: type === "login" ? login.totp || "" : "",
+    notes: joinNotes(item.notes, extra, customFields ? "Custom fields:\n" + customFields : ""),
+    favorite: !!item.favorite,
+    card:
+      type === "card"
+        ? {
+            holder: card.cardholderName || "",
+            number: card.number || "",
+            expMonth: card.expMonth || "",
+            expYear: card.expYear || "",
+            cvv: card.code || "",
+          }
+        : undefined,
+    source: { app: "bitwarden", id: typeof item.id === "string" ? item.id : null },
+  });
+}
+
+// Read a Bitwarden export (JSON, password-protected JSON, or CSV) for
+// "Sync from Bitwarden". Returns { entries, hasIds } — hasIds is true for
+// JSON, whose items carry stable Bitwarden ids. Throws BitwardenExportError
+// with a user-facing message for anything that is not a usable Bitwarden
+// export.
+export async function readBitwardenExport(text, password = "") {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{")) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new BitwardenExportError("This file isn't valid JSON.");
+    }
+    const kind = bitwardenExportKind(parsed);
+    if (kind === "account") throw new BitwardenExportError(ACCOUNT_RESTRICTED_MESSAGE);
+    if (kind === "password") parsed = await decryptBitwardenExport(parsed, password);
+    else if (kind !== "plain") throw new BitwardenExportError("This isn't a Bitwarden export file.");
+    const entries = parsed.items.filter((i) => i && typeof i === "object").map(bitwardenItemToEntry);
+    return { entries, hasIds: true };
+  }
+  const rows = parseCSV(text);
+  const headers = (rows[0] || []).map((h) => h.trim().toLowerCase());
+  if (!isBitwardenCSVHeader(headers)) {
+    throw new BitwardenExportError("This isn't a Bitwarden export file (.json or .csv).");
+  }
+  return { entries: detectAndImportCSV(text), hasIds: false };
+}
+
+// Bitwarden CSV: folder,favorite,type,name,notes,fields,reprompt,login_uri,
+// login_username,login_password,login_totp
+function isBitwardenCSVHeader(headers) {
+  return ["folder", "type", "name", "login_uri", "login_password"].every((h) => headers.includes(h));
+}
+
+// True when a parsed JSON file is a Bitwarden export the plain importer
+// can't read (encrypted). Lets the generic import explain what to do.
+function encryptedBitwardenHint(parsed) {
+  const kind = bitwardenExportKind(parsed);
+  if (kind === "account") return ACCOUNT_RESTRICTED_MESSAGE;
+  if (kind === "password") {
+    return 'This Bitwarden export is password protected. Use "Sync from Bitwarden" below, which can open it.';
+  }
+  return null;
+}
 
 function parseCSV(text) {
   const lines = [];
@@ -49,7 +184,8 @@ export function detectAndImportFile(fileContent) {
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
     try {
       return detectAndImportJSON(trimmed);
-    } catch {
+    } catch (e) {
+      if (e instanceof BitwardenExportError) throw e;
       /* fall back to CSV if JSON parse fails */
     }
   }
@@ -65,36 +201,15 @@ export function detectAndImportJSON(jsonContent) {
     return parsed.entries.map((e) => newEntry(e));
   }
 
+  // Encrypted Bitwarden export: can't be read here, say why.
+  const hint = encryptedBitwardenHint(parsed);
+  if (hint) throw new BitwardenExportError(hint);
+
   // Case 2: Bitwarden JSON export ({ items: [...] })
   if (parsed && Array.isArray(parsed.items)) {
     for (const item of parsed.items) {
-      if (!item) continue;
-      const login = item.login || {};
-      const card = item.card || {};
-      const uri = (login.uris && login.uris[0] && login.uris[0].uri) || item.uri || "";
-      
-      let type = "login";
-      if (item.type === 2) type = "card";
-      else if (item.type === 3) type = "note";
-
-      imported.push(
-        newEntry({
-          type,
-          name: item.name || uri || login.username || "Bitwarden Import",
-          url: uri,
-          username: login.username || "",
-          password: login.password || "",
-          totp: login.totp || "",
-          notes: item.notes || "",
-          card: {
-            holder: card.cardholderName || "",
-            number: card.number || "",
-            expMonth: card.expMonth || "",
-            expYear: card.expYear || "",
-            cvv: card.code || "",
-          },
-        })
-      );
+      if (!item || typeof item !== "object") continue;
+      imported.push(bitwardenItemToEntry(item));
     }
     return imported;
   }
@@ -150,6 +265,8 @@ export function detectAndImportCSV(csvContent) {
   const idxNotes = findCol("notes", "extra", "note", "comment");
   const idxTotp = findCol("login_totp", "totp", "2fa");
   const idxType = findCol("type");
+  const idxFav = findCol("favorite");
+  const fromBitwarden = isBitwardenCSVHeader(headers);
 
   for (const row of dataRows) {
     const name = idxName !== -1 ? row[idxName] : "";
@@ -174,6 +291,8 @@ export function detectAndImportCSV(csvContent) {
       password,
       notes,
       type,
+      favorite: fromBitwarden && idxFav !== -1 && row[idxFav] === "1",
+      source: fromBitwarden ? { app: "bitwarden", id: null } : null,
     });
     if (totp) entry.totp = totp;
     imported.push(entry);

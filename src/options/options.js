@@ -1,4 +1,5 @@
-import { detectAndImportFile, exportToCSV } from "../lib/importer.js";
+import { detectAndImportFile, exportToCSV, readBitwardenExport } from "../lib/importer.js";
+import { bitwardenExportKind } from "../lib/bitwarden-export.js";
 import { applyTheme } from "../lib/theme.js";
 
 applyTheme();
@@ -278,3 +279,73 @@ $("theme-select")?.addEventListener("change", async (e) => {
 });
 
 refresh();
+
+// ---- Sync from Bitwarden ---------------------------------------------------
+async function showBitwardenLastSync() {
+  const { bitwarden_last_sync: last } = await chrome.storage.local.get("bitwarden_last_sync");
+  $("bw-last").textContent = last
+    ? `Last synced ${new Date(last.at).toLocaleString()}: ${last.added} added, ${last.updated} updated` +
+      (last.trashed ? `, ${last.trashed} moved to Trash` : "") +
+      (last.conflicts ? `, ${last.conflicts} conflicts` : "") +
+      "."
+    : "";
+}
+showBitwardenLastSync();
+
+// Show the password box only for a password-protected export.
+$("bw-file")?.addEventListener("change", async () => {
+  const file = $("bw-file").files?.[0];
+  let kind = null;
+  if (file && file.size < 50 * 1024 * 1024) {
+    try {
+      kind = bitwardenExportKind(JSON.parse(await file.text()));
+    } catch {
+      /* CSV or not JSON */
+    }
+  }
+  $("bw-pass-wrap").hidden = kind !== "password";
+  msg($("bw-msg"), "");
+});
+
+$("bw-sync-btn")?.addEventListener("click", () => {
+  withLoading($("bw-sync-btn"), async () => {
+    const file = $("bw-file").files?.[0];
+    if (!file) return msg($("bw-msg"), "Choose your Bitwarden export file first.", "err");
+    msg($("bw-msg"), "Reading export…");
+    let parsed;
+    try {
+      parsed = await readBitwardenExport(await file.text(), $("bw-pass").value);
+    } catch (e) {
+      return msg($("bw-msg"), e.message || "Couldn't read that file.", "err");
+    }
+    if (!parsed.entries.length) return msg($("bw-msg"), "No items found in that export.", "err");
+
+    const res = await send("BITWARDEN_SYNC", {
+      entries: parsed.entries,
+      hasIds: parsed.hasIds,
+      removeMissing: $("bw-remove").checked,
+    });
+    if (!res.ok) return msg($("bw-msg"), res.error || "Sync failed.", "err");
+
+    const parts = [`${res.added} added`, `${res.updated} updated`, `${res.unchanged} unchanged`];
+    if (res.keptLocal) parts.push(`${res.keptLocal} kept as edited in DrivePass`);
+    if (res.trashed) parts.push(`${res.trashed} moved to Trash`);
+    let text = "Synced from Bitwarden: " + parts.join(", ") + ".";
+    if (res.conflicts.length) {
+      text += ` Changed in both apps, so DrivePass's version was kept: ${res.conflicts.join(", ")}.`;
+    }
+    if (res.keptDeleted.length) {
+      text += ` Deleted in Bitwarden but edited here, so kept: ${res.keptDeleted.join(", ")}.`;
+    }
+    if (res.sync && res.sync.error) text += ` Drive sync failed: ${res.sync.error}`;
+    text += " Delete the export file now: it holds your passwords.";
+    if ($("bw-remove").checked && !parsed.hasIds) {
+      text += " (Deleted items weren't checked: that needs a .json export.)";
+    }
+    msg($("bw-msg"), text, res.conflicts.length || res.sync?.error ? "err" : "ok");
+    $("bw-file").value = "";
+    $("bw-pass").value = "";
+    $("bw-pass-wrap").hidden = true;
+    showBitwardenLastSync();
+  });
+});

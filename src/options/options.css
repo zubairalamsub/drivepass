@@ -15,3 +15,6 @@ button.danger:hover { background: var(--danger); color: #fff; }
 .status { font-size: 13px; margin-top: 10px; font-weight: 500; }
 .ok { color: var(--ok); } .err { color: var(--danger); }
 .pill { padding: 3px 10px; background: var(--bg); border: 1px solid var(--border); }
+
+/* The hidden attribute must win over the display rules above (e.g. label). */
+[hidden] { display: none !important; }

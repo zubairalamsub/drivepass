@@ -82,6 +82,31 @@
     </section>
 
     <section>
+      <h2>Sync from Bitwarden</h2>
+      <p class="muted">
+        Keep DrivePass up to date with Bitwarden by importing a newer export. Logins that changed in
+        Bitwarden are updated (the old password stays in the entry's history) and new ones are added.
+        Anything you've edited in DrivePass since the last sync is never overwritten. Nothing is sent
+        to Bitwarden.
+      </p>
+      <p class="muted">In Bitwarden, use <em>Export vault</em> (web vault: Tools → Export vault), format <strong>.json</strong> (plain or
+        password protected). CSV works too, but can't detect deleted items.</p>
+      <p id="bw-last" class="muted"></p>
+      <label>Bitwarden export file
+        <input id="bw-file" type="file" accept=".json,.csv" />
+      </label>
+      <label id="bw-pass-wrap" hidden>Export password (the one you set in Bitwarden)
+        <input id="bw-pass" type="password" autocomplete="off" />
+      </label>
+      <label style="display:flex; align-items:center; gap:8px;">
+        <input id="bw-remove" type="checkbox" style="width:auto; margin:0;" />
+        Move items deleted in Bitwarden to Trash (JSON only)
+      </label>
+      <button id="bw-sync-btn">Sync from Bitwarden</button>
+      <p id="bw-msg" class="status"></p>
+    </section>
+
+    <section>
       <h2>Trash &amp; Recovery Bin</h2>
       <p class="muted">Recently deleted items can be restored here before being permanently purged.</p>
       <div id="trash-list" style="margin-top:10px;"></div>

@@ -44,6 +44,9 @@ export function newEntry(data = {}) {
     createdAt: data.createdAt || now,
     updatedAt: now,
     deletedAt: data.deletedAt || null, // tombstone for sync
+    // Where an imported entry came from, for "Sync from Bitwarden":
+    // { app: "bitwarden", id, fingerprint } — see bitwarden-sync.js.
+    source: data.source && typeof data.source === "object" ? data.source : null,
   };
 }
 

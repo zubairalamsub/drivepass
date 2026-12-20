@@ -86,10 +86,11 @@ test("imports a Bitwarden JSON export", () => {
 });
 
 test("maps Bitwarden card and note item types", () => {
+  // Bitwarden CipherType: 1 Login, 2 SecureNote, 3 Card, 4 Identity, 5 SshKey.
   const json = JSON.stringify({
     items: [
-      { type: 2, name: "Visa", card: { cardholderName: "A B", number: "4111", code: "123" } },
-      { type: 3, name: "Note", notes: "secret text" },
+      { type: 3, name: "Visa", card: { cardholderName: "A B", number: "4111", code: "123" } },
+      { type: 2, name: "Note", notes: "secret text" },
     ],
   });
   const [card, note] = detectAndImportJSON(json);
